@@ -24,6 +24,9 @@ internal static class EvidenceTests
 
         var unityFrame = Classify("Unity", "UnityEngine.DebugLogHandler:Internal_LogException()\nExample.Capture:Run()");
         Check(unityFrame.Confidence == Confidence.ModFrame && unityFrame.Attribution.StartsWith("Top mod frame"), "Unity colon frame syntax");
+        var clientEffects = Classify("Unity", "KropClientEffects.AudioFilters.Tick () (at <b7757df7a606482ea848c2bed952e416>:0)\nKropClientEffects.RuntimeDriver.LateUpdate () (at <b7757df7a606482ea848c2bed952e416>:0)");
+        Check(clientEffects.Confidence == Confidence.ModFrame && clientEffects.Attribution.Contains("Client Effects"),
+            "Unity exception frames without an at prefix resolve their assembly");
 
         var reflection = Classify("HarmonyX", "AccessTools.Field: Could not find field for type Ship and name lastDamagedBy");
         Check(reflection.Confidence == Confidence.Unknown, "reflection warning lacks evidence of the calling mod");
@@ -37,13 +40,21 @@ internal static class EvidenceTests
     private static void TestProfile()
     {
         var report = new ProfileReport(new[] { "Overall load", "Spike only" });
-        for (int i = 0; i < 19; i++) report.AddFrame(10d, new[] { 3d, 0d }, 80d);
-        report.AddFrame(120d, new[] { 2d, 30d }, 80d);
+        for (int i = 0; i < 19; i++) report.AddFrame(10d, new[] { 3d, 0d });
+        report.AddFrame(120d, new[] { 2d, 30d }, new[] { "Update", "Tick" }, new[] { 1d, 24d });
+        report.SkipFrame();
         report.Finish();
-        Check(report.Frames == 20 && report.SlowFrames == 1 && report.FrameP95 == 10d, "frame totals and p95");
+        Check(report.Frames == 20 && report.SkippedFrames == 1 && report.Elapsed == 310d
+            && report.SlowFrames == 1 && report.FrameP95 == 10d, "frame totals and p95 exclude skipped frames");
         Check(report.Mods[0].Total == 59d && report.Mods[1].SlowTotal == 30d, "average and spike owners can differ");
         Check(report.Worst.Count == 8 && report.Worst[0].Owners[0].Name == "Spike only"
             && report.Worst[0].Measured == 32d, "worst frame keeps its direct contributors");
+        Check(report.FrameMedian == 10d && report.FrameP99 == 120d && report.Worst[0].Outside == 88d,
+            "tail frame time and unattributed time");
+        Check(report.Worst[0].Owners[0].Method == "Tick" && report.Worst[0].Owners[0].MethodMilliseconds == 24d,
+            "the method comes from the selected frame");
+        Check(report.ExcessOnSlowFrames(report.Mods[0]) == -1d && report.ExcessOnSlowFrames(report.Mods[1]) == 30d,
+            "steady load and spike growth are distinct");
         Check(ProfileReport.ExclusiveTicks(50, 15) == 35 && ProfileReport.ExclusiveTicks(10, 20) == 0, "nested time is deducted");
         report.Mods[0].AddMethod("First", 3, 9d);
         report.Mods[0].AddMethod("Heaviest", 2, 12d);
@@ -54,7 +65,8 @@ internal static class EvidenceTests
     private static Finding Classify(string source, string stack)
     {
         return Evidence.Attribute(source, stack,
-            (method, id) => id == VwsModule ? "NuclearOption-VWS 1.3.5" : method == "Example.Capture:Run" ? "Example" : null,
+            (method, id) => id == VwsModule ? "NuclearOption-VWS 1.3.5" : method == "Example.Capture:Run" ? "Example"
+                : id == "b7757df7a606482ea848c2bed952e416" ? "Client Effects" : null,
             logger => logger == "Blueprinter" ? "Blueprinter 2.1.2" : null,
             method => method.Contains("DMD<UnitPart::TakeDamage>") ? new[] { "Trainer", "Hydra" } : Array.Empty<string>());
     }

@@ -14,7 +14,7 @@ namespace ModDiagnostics
     internal sealed class ModProfiler : IDisposable
     {
         private const string PatchId = "ua.ncmod.moddiagnostics.profile";
-        private const int PatchesPerUpdate = 12;
+        private const int TargetHookLimit = 12;
         private const BindingFlags Declared = BindingFlags.Instance | BindingFlags.Public
             | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
         private static readonly HashSet<string> CallbackNames = new HashSet<string> { "Update", "FixedUpdate", "LateUpdate", "OnGUI" };
@@ -27,6 +27,8 @@ namespace ModDiagnostics
             internal string Method;
             internal long Total;
             internal long Calls;
+            internal long FrameTicks;
+            internal long FrameCalls;
         }
 
         private struct Timing
@@ -41,6 +43,10 @@ namespace ModDiagnostics
         private KeyValuePair<MethodBase, Hook>[] targets = Array.Empty<KeyValuePair<MethodBase, Hook>>();
         private readonly int mainThread = Thread.CurrentThread.ManagedThreadId;
         private double[] frameTimes;
+        private string[] topMethods;
+        private double[] topTimes;
+        private readonly List<Hook> activeHooks = new List<Hook>();
+        private bool skipFrame;
         private long frameStart;
         private long startTime;
         private long readyAt;
@@ -53,8 +59,9 @@ namespace ModDiagnostics
         private bool measuring;
         private bool cleanupRequested;
         private bool disposed;
+        private long nextPatchAt;
 
-        internal const int DurationSeconds = 15;
+        private int durationSeconds;
         internal ProfileReport Report { get; private set; }
         internal int HookCount => hooks.Count;
         internal int FailedHooks { get; private set; }
@@ -64,6 +71,7 @@ namespace ModDiagnostics
         internal bool HasReport { get; private set; }
         internal bool IsMeasuring => measuring;
         internal string Error { get; private set; }
+        internal string TargetName { get; private set; }
         internal string Status
         {
             get
@@ -71,45 +79,54 @@ namespace ModDiagnostics
                 if (cleanupRequested) return "Removing timing hooks…";
                 if (!Busy) return HasReport ? "Recording complete" : "Ready";
                 if (installIndex < targets.Length) return $"Preparing hooks · {installIndex}/{targets.Length}";
-                return measuring ? $"Recording · {Math.Max(0d, DurationSeconds - (Stopwatch.GetTimestamp() - startTime) * MillisecondsPerTick / 1000d):0.0} s left"
+                return measuring ? $"Recording · {Math.Max(0d, durationSeconds - Report.Elapsed / 1000d):0.0} s left"
                     : "Waiting for the next frame…";
             }
         }
 
-        internal void Start(float slowThreshold)
+        internal void Start(float slowThreshold, int seconds, string[] requestedPlugins = null, bool includeHarmony = false)
         {
             if (Busy || disposed || CleanupErrors != 0) return;
             hooks.Clear();
             Error = null;
             threshold = slowThreshold;
+            durationSeconds = seconds;
+            TargetName = null;
+            nextPatchAt = 0L;
             FailedHooks = CleanupErrors = MeasuredHooks = installIndex = cleanupIndex = 0;
             frameStart = startTime = childTime = 0L;
             depth = 0;
+            skipFrame = false;
+            activeHooks.Clear();
             Busy = true;
             HasReport = false;
             Report = null;
-            try { BuildTargets(); }
+            try { BuildTargets(requestedPlugins, includeHarmony); }
             catch (Exception exception)
             {
                 Error = "Could not discover timing hooks: " + exception.Message;
                 Busy = false;
                 return;
             }
-            if (targets.Length == 0)
-            {
-                Busy = false;
-                HasReport = true;
-            }
         }
 
-        private void BuildTargets()
+        private void BuildTargets(string[] requestedPlugins, bool includeHarmony)
         {
+            targets = Array.Empty<KeyValuePair<MethodBase, Hook>>();
+            if (requestedPlugins == null)
+            {
+                Report = new ProfileReport(Array.Empty<string>(), threshold);
+                frameTimes = Array.Empty<double>();
+                topMethods = Array.Empty<string>();
+                topTimes = Array.Empty<double>();
+                return;
+            }
             var assemblies = new Dictionary<Assembly, HashSet<string>>();
             var pluginIds = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var methods = new Dictionary<MethodBase, HashSet<string>>();
             foreach (var plugin in Chainloader.PluginInfos.Values)
             {
-                if (plugin.Instance == null) continue;
+                if (plugin.Instance == null || !requestedPlugins.Contains(plugin.Metadata.GUID, StringComparer.OrdinalIgnoreCase)) continue;
                 Assembly assembly = plugin.Instance.GetType().Assembly;
                 if (assembly == typeof(ModProfiler).Assembly) continue;
                 string name = plugin.Metadata.Name + " " + plugin.Metadata.Version;
@@ -117,10 +134,14 @@ namespace ModDiagnostics
                 if (!assemblies.TryGetValue(assembly, out var owners)) assemblies[assembly] = owners = new HashSet<string>();
                 owners.Add(name);
             }
+            TargetName = string.Join(", ", pluginIds.Values);
 
             foreach (var pair in assemblies)
             {
                 string label = Label(pair.Key, pair.Value);
+                if (Chainloader.PluginInfos.Values.Count(plugin => plugin.Instance != null
+                    && plugin.Instance.GetType().Assembly == pair.Key) > 1)
+                    label = pair.Key.GetName().Name + " (shared assembly)";
                 Type[] types;
                 try { types = pair.Key.GetTypes(); }
                 catch (ReflectionTypeLoadException exception) { types = exception.Types; }
@@ -133,7 +154,7 @@ namespace ModDiagnostics
                 }
             }
 
-            foreach (var target in Harmony.GetAllPatchedMethods().ToArray())
+            foreach (var target in includeHarmony ? Harmony.GetAllPatchedMethods().ToArray() : Array.Empty<MethodBase>())
             {
                 var info = Harmony.GetPatchInfo(target);
                 if (info == null) continue;
@@ -142,13 +163,16 @@ namespace ModDiagnostics
                     MethodInfo method = patch.PatchMethod;
                     if (method?.DeclaringType == null || method.DeclaringType.Assembly == typeof(ModProfiler).Assembly) continue;
                     if (pluginIds.TryGetValue(patch.owner, out string name)) AddMethod(methods, method, name);
-                    else if (assemblies.TryGetValue(method.DeclaringType.Assembly, out var owners))
-                        AddMethod(methods, method, Label(method.DeclaringType.Assembly, owners));
                 }
             }
 
-            var labels = new List<string>();
-            targets = methods.Select(pair =>
+            var labels = pluginIds.Values.Distinct().ToList();
+            int perAssembly = Math.Max(1, TargetHookLimit / Math.Max(1, assemblies.Count));
+            targets = methods.OrderBy(pair => CallbackNames.Contains(pair.Key.Name) ? 0 : 1)
+                .ThenBy(pair => pair.Key.DeclaringType.FullName, StringComparer.Ordinal)
+                .ThenBy(pair => pair.Key.Name, StringComparer.Ordinal)
+                .GroupBy(pair => pair.Key.DeclaringType.Assembly).SelectMany(group => group.Take(perAssembly))
+                .Take(TargetHookLimit).Select(pair =>
             {
                 string label = Label(pair.Key.DeclaringType.Assembly, pair.Value);
                 int index = labels.IndexOf(label);
@@ -159,8 +183,10 @@ namespace ModDiagnostics
                     Method = pair.Key.DeclaringType.FullName + "." + pair.Key.Name
                 });
             }).ToArray();
-            Report = new ProfileReport(labels);
+            Report = new ProfileReport(labels, threshold);
             frameTimes = new double[labels.Count];
+            topMethods = new string[labels.Count];
+            topTimes = new double[labels.Count];
         }
 
         private static string Label(Assembly assembly, HashSet<string> owners)
@@ -176,11 +202,15 @@ namespace ModDiagnostics
         internal void Update()
         {
             if (!Busy) return;
+            if (Time.timeScale <= 0f)
+            {
+                if (!cleanupRequested) Stop();
+                return;
+            }
             if (cleanupRequested)
             {
                 RemoveBoundary();
-                int end = Math.Min(cleanupIndex + PatchesPerUpdate, installIndex);
-                while (cleanupIndex < end) RemoveHook(targets[cleanupIndex++].Key);
+                if (cleanupIndex < installIndex && CanChangeHook()) RemoveHook(targets[cleanupIndex++].Key);
                 if (cleanupIndex >= installIndex) Busy = cleanupRequested = false;
                 return;
             }
@@ -195,9 +225,9 @@ namespace ModDiagnostics
                 return;
             }
 
-            int batchEnd = Math.Min(installIndex + PatchesPerUpdate, targets.Length);
-            while (installIndex < batchEnd)
+            if (installIndex < targets.Length)
             {
+                if (!CanChangeHook()) return;
                 var target = targets[installIndex++];
                 try
                 {
@@ -230,8 +260,18 @@ namespace ModDiagnostics
             }
         }
 
+        private bool CanChangeHook()
+        {
+            long now = Stopwatch.GetTimestamp();
+            if (now < nextPatchAt) return false;
+            nextPatchAt = now + Stopwatch.Frequency / 6;
+            return true;
+        }
+
         private void FrameBoundary()
         {
+            if (cleanupRequested || disposed) return;
+            if (Time.timeScale <= 0f) { Stop(); return; }
             long now = Stopwatch.GetTimestamp();
             if (!measuring)
             {
@@ -239,14 +279,36 @@ namespace ModDiagnostics
                 frameStart = startTime = now;
                 measuring = true;
                 recording = this;
+                skipFrame = !Application.isFocused;
                 return;
             }
 
-            Report.AddFrame((now - frameStart) * MillisecondsPerTick, frameTimes, threshold);
+            bool focused = Application.isFocused;
+            if (skipFrame || !focused) Report.SkipFrame();
+            else
+            {
+                foreach (Hook hook in activeHooks)
+                {
+                    hook.Total += hook.FrameTicks;
+                    hook.Calls += hook.FrameCalls;
+                    double time = hook.FrameTicks * MillisecondsPerTick;
+                    if (time <= topTimes[hook.Owner]) continue;
+                    topTimes[hook.Owner] = time;
+                    topMethods[hook.Owner] = hook.Method;
+                }
+                Report.AddFrame((now - frameStart) * MillisecondsPerTick, frameTimes, topMethods, topTimes);
+            }
+            foreach (Hook hook in activeHooks) hook.FrameCalls = hook.FrameTicks = 0;
+            activeHooks.Clear();
             Array.Clear(frameTimes, 0, frameTimes.Length);
-            frameStart = now;
-            if (now - startTime >= DurationSeconds * Stopwatch.Frequency) Stop();
+            Array.Clear(topTimes, 0, topTimes.Length);
+            Array.Clear(topMethods, 0, topMethods.Length);
+            skipFrame = !focused;
+            frameStart = Stopwatch.GetTimestamp();
+            if (Report.Frames >= 16000 || Report.Elapsed >= durationSeconds * 1000d || now - startTime >= 3 * durationSeconds * Stopwatch.Frequency) Stop();
         }
+
+        internal void MarkFocusChange() => skipFrame = true;
 
         private static void Begin(MethodBase __originalMethod, out Timing __state)
         {
@@ -268,8 +330,8 @@ namespace ModDiagnostics
             long elapsed = Stopwatch.GetTimestamp() - __state.Start;
             long exclusive = ProfileReport.ExclusiveTicks(elapsed, active.childTime);
             active.childTime = --active.depth == 0 ? 0L : __state.PreviousChildTime + elapsed;
-            __state.Hook.Total += exclusive;
-            __state.Hook.Calls++;
+            if (__state.Hook.FrameCalls++ == 0) active.activeHooks.Add(__state.Hook);
+            __state.Hook.FrameTicks += exclusive;
             active.frameTimes[__state.Hook.Owner] += exclusive * MillisecondsPerTick;
         }
 

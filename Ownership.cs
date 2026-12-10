@@ -34,6 +34,16 @@ namespace ModDiagnostics
             }
             foreach (var item in assemblies)
                 modules[item.Key.ManifestModule.ModuleVersionId.ToString("N")] = Unique(item.Value);
+            foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                if (assembly.IsDynamic || assemblies.ContainsKey(assembly)) continue;
+                string id = assembly.ManifestModule.ModuleVersionId.ToString("N");
+                string name = assembly.GetName().Name;
+                if (!modules.ContainsKey(id) && !name.StartsWith("Unity", StringComparison.OrdinalIgnoreCase)
+                    && name != "Assembly-CSharp" && !name.StartsWith("System", StringComparison.Ordinal)
+                    && name != "mscorlib" && name != "netstandard" && !name.StartsWith("Mirage", StringComparison.Ordinal))
+                    modules[id] = name + " (assembly)";
+            }
             foreach (var method in patchedMethods)
             {
                 if (method.DeclaringType == null) continue;

@@ -22,7 +22,7 @@ namespace ModDiagnostics
     internal static class Evidence
     {
         private static readonly Regex Frame = new Regex(
-            @"^[ \t]*(?:(?:at\s+(?:\(wrapper dynamic-method\)\s+)?(?<method>[^\s(]+))|(?<method>[\w.+'<>`]+:[\w<>`]+)(?=\())(?<rest>.*)$",
+            @"^[ \t]*(?:(?:at\s+(?:\(wrapper dynamic-method\)\s+)?(?<method>[^\s(]+))|(?<method>[\w.+'<>`]+:[\w<>`]+)(?=\()|(?<method>[\w.+'<>`/]+\.[\w<>`]+)(?=\s*\([^\r\n]*\)\s+\((?:at|in) ))(?<rest>[^\r\n]*)$",
             RegexOptions.Multiline | RegexOptions.CultureInvariant);
         private static readonly Regex Module = new Regex(@"<(?<id>[a-fA-F0-9]{32})>", RegexOptions.CultureInvariant);
         private static readonly Regex Bundle = new Regex(@"[^\\/""'\r\n]+\.nobp\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);

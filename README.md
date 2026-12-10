@@ -6,9 +6,11 @@ Mod Diagnostics is a standalone BepInEx 5 plugin for Nuclear Option 0.34.6. It g
 
 1. Close Nuclear Option.
 2. Download the ZIP from [Releases](https://github.com/XBarni999/Nuclear-Option-Mod-Diagnostics/releases/latest) and extract it into your game directory. You can also copy the standalone `ModDiagnostics.dll` to `BepInEx/plugins`.
-3. Start the game and press **F8** to open the window. Press **F9** to start a 15-second recording.
+3. Start the game and press **F8** to open the window. Press **F9** to start an automatic mod scan.
 
 ## Screenshots
+
+These screenshots show the v0.2.0 interface.
 
 ### Worst frame
 
@@ -24,17 +26,21 @@ The Errors tab groups log entries and shows the strength of the attribution evid
 
 ## Measure a stutter
 
-1. Load a mission and press **F9**, or choose **Record 15 s** from the **FPS** tab. The window closes while the plugin prepares timing hooks and records.
-2. Play through the stutter and open the window again with **F8**. **Worst frames** starts with the longest interval. It shows how much of that frame was spent in monitored mod code and how much was outside the hooks.
-3. Use **Overall load** to compare each mod's average milliseconds per frame, peak contribution to one frame, and total time in slow frames. Select a row to see its heaviest measured method. **Copy report** copies both views.
+1. Load a mission and press **F9** or choose **Scan all mods**. One scan checks active BepInEx plugins in groups of up to three, recording up to six seconds per group with at most 12 hooks active. Keep playing while the groups cycle. Use **Record frames only** for a lightweight recording without Harmony timing patches.
+2. Play through the stutter and wait for the completion notice. Open **F8 → FPS → Worst frames**. The breakdown shows measured mod time, the busiest method for each displayed mod on that frame, and the remaining time outside the hooks.
+3. Use **Overall load** to sort by average load or **Slow rise**. Slow rise is a mod's average time on slow frames minus its average time on the other frames in the same recording. It needs both kinds of frames. Select a row to see its busiest method across the full recording. **Copy report** copies both views.
 
-The recorder times main-thread Unity callbacks declared in plugin assemblies and Harmony prefix, postfix and finalizer bodies that can be hooked and observed. Nested timed calls are deducted from their measured parent. Each report includes the number of hooks that actually ran and the number that could not be installed. Preparation and teardown occur outside the recording. The time outside the hooks can include GPU waits, native game work, unmapped callbacks, and inlined code. This prototype has no estimate of its own instrumentation overhead.
+To measure mod code, select one plugin in **Mods** and choose **Profile this plugin**. The recorder installs at most 12 timing hooks, one at a time. It covers selected Unity callbacks by default. The optional `TargetedHarmonyHooks` setting also allows patch bodies registered to the selected plugin. A shared DLL can produce a shared assembly row. Nested timed calls are deducted from their measured parent. The time outside these hooks can include GPU waits, game code and unmeasured mods. The patch phase and teardown occur outside the recording. Pausing stops capture at the last completed frame and makes the report available. Patch cleanup resumes when gameplay resumes.
 
-The slow-frame threshold defaults to 80 ms. To compare two mod configurations, record the same part of the same mission. The threshold and hotkeys are configurable in `BepInEx/config/ua.ncmod.moddiagnostics.cfg`.
+The scan ranks observed plugins by their peak time on one frame. Groups measure different gameplay moments. Use the ranking to choose what to retest in the same scenario. A mod with no observed eligible callback has no timing evidence in that run.
+
+The recorder excludes intervals affected by loss of window focus and reports their count. It reports median, P95 and P99 frame times. The slow-frame threshold defaults to 80 ms and the recording duration defaults to 15 seconds of measured time. Set the threshold, duration and hotkeys in `BepInEx/config/ua.ncmod.moddiagnostics.cfg`. To compare two mod configurations, record the same part of the same mission.
 
 ## Inspect errors
 
-The **Errors** tab groups warnings and errors from Unity and BepInEx after the plugin initializes. Use the arrow keys or click an issue to see the evidence. **Copy details** copies its sample to the clipboard, and **Reset errors** clears the session issue list and counters.
+The **Errors** tab groups warnings and errors from Unity and BepInEx after the plugin initializes. Search by mod, message or stack, then select an issue to see its full sample, first and last seen times, and attribution. **Copy details** copies the sample to the clipboard. **Reset errors** clears the session issue list and counters.
+
+The **Mods** tab lists active BepInEx plugins with their version, plugin ID, assembly, DLL path and declared dependencies. Select **Search errors** to find evidence that mentions the selected plugin. Asset-only bundles can appear in error evidence even when they have no BepInEx plugin entry.
 
 ### How to read the evidence
 
@@ -46,8 +52,6 @@ The **Errors** tab groups warnings and errors from Unity and BepInEx after the p
 The window shows a representative stack for BepInEx exception messages that were coalesced by logger, exception type, and message. Pending events and issue history are bounded. If either fills up, the window reports dropped or evicted events.
 
 ## Build
-
-Use the .NET SDK with the .NET Framework 4.7.2 targeting pack. Set `GameDir` to a Nuclear Option 0.34.6 installation that has BepInEx 5 installed.
 
 ```powershell
 dotnet build ModDiagnostics.csproj -c Release -p:GameDir="C:\Games\Nuclear Option"

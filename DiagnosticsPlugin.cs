@@ -12,7 +12,7 @@ using BepLogger = BepInEx.Logging.Logger;
 
 namespace ModDiagnostics
 {
-    [BepInPlugin("ua.ncmod.moddiagnostics", "Mod Diagnostics", "0.2.0")]
+    [BepInPlugin("ua.ncmod.moddiagnostics", "Mod Diagnostics", "0.3.2")]
     public sealed partial class DiagnosticsPlugin : BaseUnityPlugin, ILogListener
     {
         private const int PendingLimit = 192;
@@ -41,6 +41,8 @@ namespace ModDiagnostics
             internal bool StackIsSample;
             internal long Count;
             internal int LastFrame;
+            internal float FirstSeen;
+            internal float LastSeen;
             internal Finding Finding;
         }
 
@@ -55,6 +57,9 @@ namespace ModDiagnostics
         private float lastSlowFrame;
         private ConfigEntry<Key> hotkey;
         private ConfigEntry<Key> recordKey;
+        private ConfigEntry<int> recordingSeconds;
+        private ConfigEntry<bool> includeHarmony;
+        private string pendingProfilePlugin;
         private ConfigEntry<float> slowThreshold;
         private Ownership ownership;
         private GUIStyle wrap;
@@ -65,6 +70,9 @@ namespace ModDiagnostics
         private bool trackFrames;
         private bool onlyErrors;
         private bool profileTab = true;
+        private bool modsTab;
+        private string errorSearch = "";
+        private Vector2 evidenceScroll;
         private bool startRecording;
         private readonly ModProfiler profiler = new ModProfiler();
         private float reportNoticeUntil;
@@ -73,7 +81,11 @@ namespace ModDiagnostics
         private void Awake()
         {
             hotkey = Config.Bind("Window", "ToggleKey", Key.F8, "Key to open and close the diagnostics panel.");
-            recordKey = Config.Bind("Performance", "RecordKey", Key.F9, "Start a 15-second mod timing recording.");
+            recordKey = Config.Bind("Performance", "RecordKey", Key.F9, "Start the automatic mod scan.");
+            recordingSeconds = Config.Bind("Performance", "RecordingSeconds", 15,
+                new ConfigDescription("Number of focused seconds to measure.", new AcceptableValueRange<int>(5, 60)));
+            includeHarmony = Config.Bind("Performance", "TargetedHarmonyHooks", false,
+                "Also time selected Harmony patch methods when recording one plugin.");
             slowThreshold = Config.Bind("Performance", "SlowFrameMilliseconds", 80f,
                 new ConfigDescription("Count rendered frame intervals at or above this value, including scene loads.",
                     new AcceptableValueRange<float>(20f, 2000f)));
@@ -88,6 +100,8 @@ namespace ModDiagnostics
             BepLogger.Listeners.Remove(this);
         }
 
+        private void OnApplicationFocus(bool focused) => profiler.MarkFocusChange();
+
         void IDisposable.Dispose() { }
 
         void ILogListener.LogEvent(object sender, LogEventArgs e)
@@ -101,7 +115,7 @@ namespace ModDiagnostics
 
         private void UnityLog(string condition, string stack, LogType type)
         {
-            bool performanceWarning = type == LogType.Log && condition.Contains("[PerformanceTracker] [Warn]");
+            bool performanceWarning = condition.Contains("[PerformanceTracker] [Warn]");
             if (type == LogType.Log && !performanceWarning) return;
             Capture(performanceWarning ? "Game performance" : "Unity", condition, stack ?? "", null,
                 performanceWarning || type == LogType.Warning);
@@ -143,31 +157,39 @@ namespace ModDiagnostics
 
             Drain();
             var keyboard = Keyboard.current;
-            if (startRecording || (keyboard != null && recordKey.Value != Key.None && keyboard[recordKey.Value].wasPressedThisFrame))
+            if (keyboard != null && recordKey.Value != Key.None && keyboard[recordKey.Value].wasPressedThisFrame)
             {
+                RequestScan();
+                if (scanInProgress && Time.timeScale > 0f) visible = false;
+            }
+            if (startRecording)
+            {
+                string target = pendingProfilePlugin;
                 startRecording = false;
-                if (!profiler.Busy && profiler.CleanupErrors == 0)
+                pendingProfilePlugin = null;
+                if (!scanInProgress && !profiler.Busy && profiler.CleanupErrors == 0 && Time.timeScale > 0f)
                 {
                     profileTab = true;
+                    scanVisible = false;
+                    modsTab = false;
                     visible = false;
                     spikeIndex = selectedMod = 0;
-                    profiler.Start(slowThreshold.Value);
+                    profiler.Start(slowThreshold.Value, recordingSeconds.Value, target == null ? null : new[] { target }, includeHarmony.Value);
                 }
             }
             bool wasBusy = profiler.Busy;
             profiler.Update();
-            if (wasBusy && !profiler.Busy) reportNoticeUntil = Time.unscaledTime + 5f;
+            if (wasBusy && !profiler.Busy && !scanInProgress) reportNoticeUntil = Time.unscaledTime + 5f;
+            AdvanceScan();
             if (keyboard != null && hotkey.Value != Key.None && keyboard[hotkey.Value].wasPressedThisFrame)
             {
                 visible = !visible;
                 if (visible)
                 {
-                    ownership = new Ownership(Harmony.GetAllPatchedMethods());
-                    foreach (var issue in issues.Values) issue.Finding = null;
-                    Refresh();
+                    if (!profileTab && !modsTab) Refresh();
                 }
             }
-            if (!visible || profileTab) return;
+            if (!visible || profileTab || modsTab) return;
             if (Time.unscaledTime >= refreshAt) Refresh();
             if (keyboard == null) return;
             if (keyboard.upArrowKey.wasPressedThisFrame) Select(selection - 1);
@@ -193,6 +215,12 @@ namespace ModDiagnostics
                 string stack = sample.Exception?.StackTrace ?? sample.Stack;
                 // Keep exception sites separate, even when their messages match.
                 string evidence = stack.Length == 0 ? sample.Message : stack;
+                if (sample.Source == "Game performance")
+                {
+                    int start = title.IndexOf("[Warn] ", StringComparison.Ordinal) + "[Warn] ".Length;
+                    int end = title.IndexOf(" took ", start, StringComparison.Ordinal);
+                    if (end > start) { title = title.Substring(start, end - start); evidence = title; }
+                }
                 var signature = (sample.Source, title, evidence);
                 if (!issues.TryGetValue(signature, out var issue))
                 {
@@ -205,28 +233,44 @@ namespace ModDiagnostics
                     issues[signature] = issue = new Issue
                     {
                         Source = sample.Source, Title = title, Message = sample.Message, Stack = stack,
-                        Warning = sample.Warning, StackIsSample = sample.Exception != null
+                        Warning = sample.Warning, StackIsSample = sample.Exception != null, FirstSeen = Time.unscaledTime
                     };
                 }
                 issue.Count += sample.Count;
+                if (sample.Source == "Game performance") issue.Message = sample.Message;
                 issue.Warning &= sample.Warning;
                 issue.LastFrame = Time.frameCount;
+                issue.LastSeen = Time.unscaledTime;
             }
         }
 
         private void Refresh()
         {
+            if (ownership == null) ownership = new Ownership(Harmony.GetAllPatchedMethods());
             refreshAt = Time.unscaledTime + 0.5f;
-            ordered = issues.Values.Where(issue => !onlyErrors || !issue.Warning)
+            ordered = issues.Values.Where(issue => (!onlyErrors || !issue.Warning) && MatchesIssue(issue))
                 .OrderByDescending(issue => issue.Count).ThenByDescending(issue => issue.LastFrame).ToArray();
             int index = Array.IndexOf(ordered, selected);
             Select(index >= 0 ? index : selection);
         }
 
+        private bool MatchesIssue(Issue issue)
+        {
+            if (string.IsNullOrWhiteSpace(errorSearch)) return true;
+            Identify(issue);
+            return Contains(issue.Source, errorSearch) || Contains(issue.Message, errorSearch)
+                || Contains(issue.Stack, errorSearch) || Contains(issue.Finding.Attribution, errorSearch);
+        }
+
+        private static bool Contains(string value, string query) =>
+            value != null && value.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0;
+
         private void Select(int index)
         {
             selection = Mathf.Clamp(index, 0, Mathf.Max(0, ordered.Length - 1));
-            selected = ordered.Length == 0 ? null : ordered[selection];
+            var next = ordered.Length == 0 ? null : ordered[selection];
+            if (next != selected) evidenceScroll = Vector2.zero;
+            selected = next;
             if (selected != null) Identify(selected);
         }
 
@@ -258,28 +302,46 @@ namespace ModDiagnostics
         {
             if (!visible)
             {
-                if (profiler.Busy && !profiler.IsMeasuring)
+                if (scanInProgress)
+                    GUI.Box(new Rect(Screen.width - 290, 16, 273, 27), $"Scanning mods · {scanFinished}/{scanGroups} groups · {hotkey.Value}");
+                else if (profiler.Busy && !profiler.IsMeasuring)
                     GUI.Box(new Rect(Screen.width - 290, 16, 273, 27), profiler.Status);
                 else if (Time.unscaledTime < reportNoticeUntil)
                     GUI.Box(new Rect(Screen.width - 290, 16, 273, 27), $"Recording finished  ·  {hotkey.Value} to view");
                 return;
             }
             wrap = wrap ?? new GUIStyle(GUI.skin.label) { wordWrap = true, richText = false };
-            float width = Mathf.Min(Screen.width - 30f, 900f);
-            float height = Mathf.Min(Screen.height - 30f, 660f);
-            GUI.Box(new Rect(15f, 15f, width, height), GUIContent.none);
-            GUI.BeginGroup(new Rect(15f, 15f, width, height));
-            GUI.Label(new Rect(14, 9, width - 120, 25), "Mod Diagnostics   /   " + (profileTab ? "FPS" : "Errors"));
+            const float width = 920f, height = 660f;
+            float scale = Mathf.Min((Screen.width - 24f) / width, (Screen.height - 24f) / height, 1.5f);
+            Matrix4x4 previous = GUI.matrix;
+            GUI.matrix = Matrix4x4.TRS(new Vector3((Screen.width - width * scale) / 2f, (Screen.height - height * scale) / 2f, 0),
+                Quaternion.identity, new Vector3(scale, scale, 1)) * previous;
+            Paint(new Rect(0, 0, width, height), new Color32(18, 24, 34, 250));
+            Paint(new Rect(0, 0, width, 70), new Color32(29, 40, 55, 255));
+            Paint(new Rect(0, 69, width, 2), new Color32(77, 200, 187, 255));
+            GUI.BeginGroup(new Rect(0, 0, width, height));
+            GUI.Label(new Rect(14, 9, width - 120, 25), "MOD DIAGNOSTICS  /  " + (profileTab ? "FPS" : modsTab ? "MOD INVENTORY" : "ERRORS"));
             if (GUI.Button(new Rect(width - 105, 8, 92, 25), "Close " + hotkey.Value)) visible = false;
-            if (GUI.Button(new Rect(14, 39, 100, 27), profileTab ? "● FPS" : "FPS")) profileTab = true;
-            if (GUI.Button(new Rect(120, 39, 100, 27), profileTab ? "Errors" : "● Errors"))
+            if (GUI.Button(new Rect(14, 39, 100, 27), profileTab ? "● FPS" : "FPS")) { profileTab = true; modsTab = false; }
+            if (GUI.Button(new Rect(120, 39, 100, 27), !profileTab && !modsTab ? "● Errors" : "Errors"))
             {
-                profileTab = false;
+                profileTab = modsTab = false;
                 Refresh();
             }
+            if (GUI.Button(new Rect(226, 39, 100, 27), modsTab ? "● Mods" : "Mods")) { modsTab = true; profileTab = false; }
             if (profileTab) DrawProfile(width, height);
+            else if (modsTab) DrawMods(width, height);
             else DrawErrors(width, height);
             GUI.EndGroup();
+            GUI.matrix = previous;
+        }
+
+        private static void Paint(Rect rect, Color color)
+        {
+            Color old = GUI.color;
+            GUI.color = color;
+            GUI.DrawTexture(rect, Texture2D.whiteTexture);
+            GUI.color = old;
         }
 
         private void DrawErrors(float width, float height)
@@ -288,17 +350,19 @@ namespace ModDiagnostics
                 $"Session slow frames: {slowFrames}    Last: {lastSlowFrame:0.0} ms    Worst: {worstFrame:0.0} ms");
             bool errorFilter = GUI.Toggle(new Rect(14, 74, 160, 22), onlyErrors, "Errors only");
             if (errorFilter != onlyErrors) { onlyErrors = errorFilter; Refresh(); }
+            GUI.Label(new Rect(175, 75, 58, 24), "Search");
+            string query = GUI.TextField(new Rect(231, 75, width - 359, 23), errorSearch, 120);
+            if (query != errorSearch) { errorSearch = query; Refresh(); }
             if (GUI.Button(new Rect(width - 105, 73, 92, 24), "Reset errors")) Reset();
 
-            int rows = Mathf.Clamp((int)((height - 320f) / 25f), 3, PageSize);
+            int rows = 6;
             int start = selection / rows * rows;
             for (int i = 0; i < rows && start + i < ordered.Length; i++)
             {
                 var issue = ordered[start + i];
                 Identify(issue);
                 string evidence = Evidence.FirstLine(issue.Finding.Attribution);
-                string title = $"{(issue == selected ? ">" : " ")} {issue.Count}×  ·  {evidence}";
-                if (issue.Finding.Confidence == Confidence.Unknown) title += $"  ·  {issue.Source}  ·  {issue.Title}";
+                string title = $"{(issue == selected ? ">" : " ")} {(issue.Warning ? "WARN" : "ERROR")}  {issue.Count}×  ·  {issue.Title}  ·  {evidence}";
                 if (GUI.Button(new Rect(14, 130 + 25 * i, width - 28, 24), Clip(title, 116))) Select(start + i);
             }
 
@@ -315,8 +379,15 @@ namespace ModDiagnostics
             {
                 string bundle = Evidence.BundleName(selected.Message);
                 string detail = selected.Finding.Attribution + "\nLogger: " + selected.Source + (bundle == null ? "" : "\nBundle mentioned: " + bundle)
-                    + "\n" + selected.Title + (selected.StackIsSample ? "\nStack sample for this logger and message." : "");
-                GUI.Label(new Rect(14, footer + 31, width - 28, height - footer - 62), detail, wrap);
+                    + $"\nFirst seen {selected.FirstSeen:0.0} s · Last seen {selected.LastSeen:0.0} s since startup"
+                    + (selected.StackIsSample ? "\nStack sample for this logger and message." : "");
+                string raw = Clip(detail + "\n\n" + selected.Message + "\n" + selected.Stack, 12000);
+                float textWidth = width - 52;
+                float body = wrap.CalcHeight(new GUIContent(raw), textWidth);
+                evidenceScroll = GUI.BeginScrollView(new Rect(14, footer + 31, width - 28, height - footer - 62),
+                    evidenceScroll, new Rect(0, 0, textWidth, body));
+                GUI.Label(new Rect(0, 0, textWidth, body), raw, wrap);
+                GUI.EndScrollView();
                 if (GUI.Button(new Rect(width - 105, footer, 91, 22), "Copy details"))
                     GUIUtility.systemCopyBuffer = $"[{selected.Source}] {selected.Count}×\n{detail}\n\n{selected.Message}\n{selected.Stack}";
             }
