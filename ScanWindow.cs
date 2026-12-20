@@ -91,6 +91,7 @@ namespace ModDiagnostics
             {
                 var copy = new StringBuilder();
                 copy.AppendLine($"Mod Diagnostics scan · {scanFinished}/{scanGroups} groups");
+                copy.AppendLine(RuntimeVersion);
                 foreach (var row in rows)
                     copy.AppendLine($"{row.Mod.Name}: avg {row.Average:0.000} ms, peak {row.Mod.Peak:0.00} ms, {row.Mod.Calls} calls; {row.Mod.HeaviestMethod}");
                 GUIUtility.systemCopyBuffer = copy.ToString();

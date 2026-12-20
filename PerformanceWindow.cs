@@ -179,6 +179,7 @@ namespace ModDiagnostics
         private string FormatReport(ProfileReport report)
         {
             var text = new StringBuilder();
+            text.AppendLine(RuntimeVersion);
             text.AppendLine($"Mod Diagnostics · {report.AverageFps:0.0} FPS average · median {report.FrameMedian:0.0} ms · P95 {report.FrameP95:0.0} ms · P99 {report.FrameP99:0.0} ms");
             text.AppendLine($"{report.Elapsed / 1000d:0.0} s measured · {report.SlowFrames}/{report.Frames} frames ≥ {report.SlowThreshold:0} ms · {report.SkippedFrames} focus intervals skipped");
             text.AppendLine($"Observed hooks: {profiler.MeasuredHooks}/{profiler.HookCount}. Failed: {profiler.FailedHooks}. Cleanup errors: {profiler.CleanupErrors}.");

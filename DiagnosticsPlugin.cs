@@ -12,7 +12,7 @@ using BepLogger = BepInEx.Logging.Logger;
 
 namespace ModDiagnostics
 {
-    [BepInPlugin("ua.ncmod.moddiagnostics", "Mod Diagnostics", "0.3.2")]
+    [BepInPlugin("ua.ncmod.moddiagnostics", "Mod Diagnostics", "0.3.3")]
     public sealed partial class DiagnosticsPlugin : BaseUnityPlugin, ILogListener
     {
         private const int PendingLimit = 192;
@@ -57,6 +57,7 @@ namespace ModDiagnostics
         private float lastSlowFrame;
         private ConfigEntry<Key> hotkey;
         private ConfigEntry<Key> recordKey;
+        private static string RuntimeVersion => $"Game {Application.version} · Unity {Application.unityVersion}";
         private ConfigEntry<int> recordingSeconds;
         private ConfigEntry<bool> includeHarmony;
         private string pendingProfilePlugin;

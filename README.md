@@ -1,6 +1,6 @@
 # Mod Diagnostics for Nuclear Option
 
-Mod Diagnostics is a standalone BepInEx 5 plugin for Nuclear Option 0.34.6. It groups repeated errors and measures time spent in monitored mod code during slow frames.
+Mod Diagnostics is a standalone BepInEx 5 plugin for Nuclear Option 0.35. It groups repeated errors and measures time spent in monitored mod code during slow frames.
 
 ## Install
 
